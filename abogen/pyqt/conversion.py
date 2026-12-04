@@ -36,6 +36,8 @@ from abogen.domain.output_paths import (
 from abogen.domain.audio_helpers import build_ffmpeg_command, to_float32
 from abogen.domain.audio_sink import open_audio_sink
 from abogen.domain.conversion_engine import run_tts_segment_loop, synthesize_text, SynthParams, SegmentStats, SegmentInfo
+from abogen.domain.speech_queue import SpeechJob, SpeechQueue
+from abogen.application.conversion_ports import ConversionCancelled
 from abogen.domain.intro_outro import resolve_intro, resolve_outro
 from abogen.domain.audio_buffer import (
     create_silence,
@@ -723,6 +725,7 @@ class ConversionThread(QThread):
                     )
                     if merged_subtitle_writer:
                         merged_subtitle_writer.open()
+                        sink_stack.callback(merged_subtitle_writer.close)
                 else:
                     merged_subtitle_path = None
                     merged_subtitle_writer = None
@@ -782,6 +785,7 @@ class ConversionThread(QThread):
 
             # Instead of processing the whole text, process by chapter
             for chapter_idx, (chapter_name, voice_segments) in enumerate(chapters, 1):
+                self._raise_if_cancelled()
                 chapter_out_path = None
                 chapter_sink = None
                 chapter_subtitle_writer = None
@@ -835,6 +839,7 @@ class ConversionThread(QThread):
                         )
                         if chapter_subtitle_writer:
                             chapter_subtitle_writer.open()
+                            sink_stack.callback(chapter_subtitle_writer.close)
                     else:
                         chapter_subtitle_writer = None
                 else:
@@ -935,13 +940,21 @@ class ConversionThread(QThread):
                         # Logging must never break processing
                         logger.warning("Using split pattern: (unprintable)")
 
+                    # Lets the engine batch the sentences together on the GPU
+                    speech = SpeechQueue(
+                        SpeechJob(
+                            text=self._tts_context.normalize(text_segment),
+                            backend=self.backend,
+                            voice=loaded_voice,
+                            speed=self.speed,
+                            split_pattern=active_split_pattern,
+                        )
+                        for text_segment in text_segments
+                    )
+
                     for text_segment in text_segments:
                         def _qt_check_cancel() -> bool:
-                            if self.cancel_requested:
-                                sink_stack.close()
-                                self.conversion_finished.emit("Cancelled", None)
-                                return True
-                            return False
+                            return self.cancel_requested
 
                         def _qt_on_progress(pct: int, etr: str) -> None:
                             self.processed_char_count = stats.processed_chars
@@ -1013,21 +1026,45 @@ class ConversionThread(QThread):
                             use_spacy_segmentation=getattr(self, "use_spacy_segmentation", False),
                         )
 
+                        chars_before = stats.processed_chars
                         try:
-                            synthesize_text(
-                                text=text_segment,
-                                params=synth_params,
-                                backend=self.backend,
-                                voice=loaded_voice,
-                                speed=self.speed,
-                                chapter_sink=chapter_sink,
-                                on_segment=_qt_on_segment,
-                                split_pattern_override=active_split_pattern,
-                            )
+                            if speech is not None:
+                                try:
+                                    run_tts_segment_loop(
+                                        text=text_segment,
+                                        params=synth_params,
+                                        backend=speech.next_backend(),
+                                        voice=loaded_voice,
+                                        speed=self.speed,
+                                        split_pattern=active_split_pattern,
+                                        chapter_sink=chapter_sink,
+                                        on_segment=_qt_on_segment,
+                                    )
+                                except Exception:
+                                    # Any sentence in the batch may be at fault, so
+                                    # go on one by one to lose only that sentence.
+                                    speech = None
+                                    if stats.processed_chars != chars_before:
+                                        raise  # already partly written
+                                    logger.warning("Batched TTS failed", exc_info=True)
+                            if speech is None:
+                                synthesize_text(
+                                    text=text_segment,
+                                    params=synth_params,
+                                    backend=self.backend,
+                                    voice=loaded_voice,
+                                    speed=self.speed,
+                                    chapter_sink=chapter_sink,
+                                    on_segment=_qt_on_segment,
+                                    split_pattern_override=active_split_pattern,
+                                )
                         except Exception as exc:
                             self.log_updated.emit(
                                 (f"Warning: TTS failed: {exc}", "orange")
                             )
+
+                        # Outside the try above, which would report it as a TTS failure
+                        self._raise_if_cancelled()
 
                         self.processed_char_count = stats.processed_chars
                         current_time = stats.current_time
@@ -1110,6 +1147,8 @@ class ConversionThread(QThread):
                     current_time = outro_stats.current_time
                     self.log_updated.emit(("Outro synthesized.", "grey"))
 
+            self._raise_if_cancelled()
+
             # Finalize merged output file ONLY if merging
             if merge_chapters_at_end:
                 self.log_updated.emit(("\nFinalizing audio. Please wait...", "grey"))
@@ -1163,6 +1202,12 @@ class ConversionThread(QThread):
                     (f"\nAll chapters saved to: {chapters_dir}", "green"),
                     chapters_dir,
                 )
+        except ConversionCancelled:
+            try:
+                sink_stack.close()
+            except Exception:
+                logger.warning("Cleanup after cancelling failed", exc_info=True)
+            self.conversion_finished.emit("Cancelled", None)
         except Exception as e:
             # Cleanup all sinks on error
             try:
@@ -1384,6 +1429,10 @@ class ConversionThread(QThread):
                 (f"Warning: Metadata extraction error: {e}", "orange")
             )
             return [], None
+
+    def _raise_if_cancelled(self):
+        if self.cancel_requested:
+            raise ConversionCancelled("Conversion cancelled by user")
 
     def cancel(self):
         self.cancel_requested = True
